@@ -177,15 +177,15 @@ def run_sample(sample_dir_out, sample_name, mode, traj_dir, args,
         alpha_bar = alphas_cumprod[t]
 
         if mode == "euler_jump":
-            if step_idx == 0:
-                # Step 0 is the step-0 teacher's own prediction — no second pass.
-                x0_pred = x0_from_0
-            else:
-                sqrt_a = alpha_bar.sqrt().to(dtype)
-                sqrt_1ma = (1 - alpha_bar).sqrt().to(dtype)
-                x_t_jumped = sqrt_a * x0_from_0 + sqrt_1ma * noise_0
-                noise_k = run_unet_single_step(unet, scheduler, x_t_jumped, loaded, t, cfg_teacher, dtype)
-                x0_pred = derive_x0(x_t_jumped, noise_k, alpha_bar, dtype)
+            # DDIM one-shot jump: x_t_k = sqrt(α̅_k)·x0_from_0 + sqrt(1-α̅_k)·noise_0
+            # At step 0 this is a no-op (x_t_0_JUMPED == x_t_0).
+            # cfg_step0 is used ONLY for x0_from_0/noise_0; the SAVED x0_pred
+            # always uses cfg_teacher (matching OmniAvatar's convention).
+            sqrt_a = alpha_bar.sqrt().to(dtype)
+            sqrt_1ma = (1 - alpha_bar).sqrt().to(dtype)
+            x_t_jumped = sqrt_a * x0_from_0 + sqrt_1ma * noise_0
+            noise_k = run_unet_single_step(unet, scheduler, x_t_jumped, loaded, t, cfg_teacher, dtype)
+            x0_pred = derive_x0(x_t_jumped, noise_k, alpha_bar, dtype)
         else:  # fresh_noise
             eps = torch.randn(gt_latents.shape, generator=gen, device=device, dtype=dtype)
             sqrt_a = alpha_bar.sqrt().to(dtype)
