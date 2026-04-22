@@ -65,7 +65,10 @@ def parse_args():
     p.add_argument("--guidance_scale", type=float, default=1.5,
                    help="Used only for fresh_noise mode")
     p.add_argument("--cfg_step0", type=float, default=1.5,
-                   help="CFG scale for the UNet forward pass (euler_jump mode)")
+                   help="CFG scale at step 0 (used to derive the initial x0_from_0 which drives the Euler jump).")
+    p.add_argument("--cfg_teacher", type=float, default=None,
+                   help="CFG scale for the teacher re-evaluation at the JUMPED x_t_k "
+                        "(euler_jump mode). If None, falls back to --cfg_step0 (legacy behaviour).")
     p.add_argument("--resolution", type=int, default=512)
     p.add_argument("--video_fps", type=int, default=25)
     p.add_argument("--audio_feat_length", type=int, nargs=2, default=[2, 2])
@@ -134,11 +137,13 @@ def run_sample(sample_dir_out, sample_name, mode, traj_dir, args,
     timesteps = scheduler.timesteps
     alphas_cumprod = scheduler.alphas_cumprod.to(device=device, dtype=torch.float32)
 
+    cfg_teacher = args.cfg_teacher if args.cfg_teacher is not None else args.cfg_step0
     # Save schedule (same as trajectory's)
     schedule_info = {
         "t_list": [int(t.item()) for t in timesteps],
         "num_steps": args.num_inference_steps,
         "guidance_scale": args.cfg_step0 if mode == "euler_jump" else args.guidance_scale,
+        "cfg_teacher": cfg_teacher if mode == "euler_jump" else None,
         "scheduler": "DDIM",
         "mode": mode,
     }
@@ -146,6 +151,23 @@ def run_sample(sample_dir_out, sample_name, mode, traj_dir, args,
         json.dump(schedule_info, f, indent=2)
 
     gen = torch.Generator(device=device).manual_seed(args.seed)
+
+    # --- EULER-JUMP PRECOMPUTE ---
+    # In euler_jump mode we run the teacher exactly once at step 0 on the trajectory's
+    # initial noise x_t_0 (cfg=cfg_step0), derive x0_from_0, then for every subsequent
+    # step k we DDIM-jump in one shot:
+    #   x_t_k_JUMPED = sqrt(α̅_k)·x0_from_0 + sqrt(1-α̅_k)·noise_0
+    # then re-evaluate the teacher at x_t_k_JUMPED (cfg=cfg_teacher) → x0_pred.
+    # For k==0 the jump is a no-op and x0_pred == x0_from_0.
+    x0_from_0 = None
+    noise_0 = None
+    if mode == "euler_jump":
+        x_t_0_path = os.path.join(traj_sample_dir, "step_000_xt.pt")
+        x_t_0 = torch.load(x_t_0_path, map_location=device, weights_only=True).to(dtype).unsqueeze(0)
+        t0 = timesteps[0]
+        alpha_bar_0 = alphas_cumprod[t0]
+        noise_0 = run_unet_single_step(unet, scheduler, x_t_0, loaded, t0, args.cfg_step0, dtype)
+        x0_from_0 = derive_x0(x_t_0, noise_0, alpha_bar_0, dtype)
 
     for step_idx, t in enumerate(timesteps):
         out_path = os.path.join(sample_dir_out, f"step_{step_idx:03d}_x0.pt")
@@ -155,18 +177,22 @@ def run_sample(sample_dir_out, sample_name, mode, traj_dir, args,
         alpha_bar = alphas_cumprod[t]
 
         if mode == "euler_jump":
-            x_t_path = os.path.join(traj_sample_dir, f"step_{step_idx:03d}_xt.pt")
-            x_t = torch.load(x_t_path, map_location=device, weights_only=True).to(dtype).unsqueeze(0)
-            cfg = args.cfg_step0
+            if step_idx == 0:
+                # Step 0 is the step-0 teacher's own prediction — no second pass.
+                x0_pred = x0_from_0
+            else:
+                sqrt_a = alpha_bar.sqrt().to(dtype)
+                sqrt_1ma = (1 - alpha_bar).sqrt().to(dtype)
+                x_t_jumped = sqrt_a * x0_from_0 + sqrt_1ma * noise_0
+                noise_k = run_unet_single_step(unet, scheduler, x_t_jumped, loaded, t, cfg_teacher, dtype)
+                x0_pred = derive_x0(x_t_jumped, noise_k, alpha_bar, dtype)
         else:  # fresh_noise
             eps = torch.randn(gt_latents.shape, generator=gen, device=device, dtype=dtype)
             sqrt_a = alpha_bar.sqrt().to(dtype)
             sqrt_1ma = (1 - alpha_bar).sqrt().to(dtype)
             x_t = sqrt_a * gt_latents + sqrt_1ma * eps
-            cfg = args.guidance_scale
-
-        noise_pred = run_unet_single_step(unet, scheduler, x_t, loaded, t, cfg, dtype)
-        x0_pred = derive_x0(x_t, noise_pred, alpha_bar, dtype)
+            noise_pred = run_unet_single_step(unet, scheduler, x_t, loaded, t, args.guidance_scale, dtype)
+            x0_pred = derive_x0(x_t, noise_pred, alpha_bar, dtype)
 
         torch.save(x0_pred.squeeze(0).to(torch.bfloat16).cpu(), out_path)
 
