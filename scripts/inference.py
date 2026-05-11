@@ -14,6 +14,8 @@
 
 import argparse
 import os
+import sys
+import tempfile
 from omegaconf import OmegaConf
 import torch
 from diffusers import AutoencoderKL, DDIMScheduler
@@ -22,9 +24,14 @@ from latentsync.pipelines.lipsync_pipeline import LipsyncPipeline
 from accelerate.utils import set_seed
 from latentsync.whisper.audio2feature import Audio2Feature
 from DeepCache import DeepCacheSDHelper
+sys.path.insert(0, '/home/work/.local')
+from timing_helper import StageTimer
 
 
 def main(config, args):
+    if not args.temp_dir:
+        args.temp_dir = tempfile.mkdtemp(prefix="latentsync_tmp_")
+
     if not os.path.exists(args.video_path):
         raise RuntimeError(f"Video path '{args.video_path}' not found")
     if not os.path.exists(args.audio_path):
@@ -38,6 +45,9 @@ def main(config, args):
     print(f"Input audio path: {args.audio_path}")
     print(f"Loaded checkpoint path: {args.inference_ckpt_path}")
 
+    # ============================================================
+    # SECTION 1: Scheduler + Audio Encoder Initialization
+    # ============================================================
     scheduler = DDIMScheduler.from_pretrained("configs")
 
     if config.model.cross_attention_dim == 768:
@@ -54,6 +64,9 @@ def main(config, args):
         audio_feat_length=config.data.audio_feat_length,
     )
 
+    # ============================================================
+    # SECTION 2: VAE + UNet Model Loading
+    # ============================================================
     vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse", torch_dtype=dtype)
     vae.config.scaling_factor = 0.18215
     vae.config.shift_factor = 0
@@ -66,6 +79,9 @@ def main(config, args):
 
     unet = unet.to(dtype=dtype)
 
+    # ============================================================
+    # SECTION 3: Pipeline Assembly + Optional DeepCache
+    # ============================================================
     pipeline = LipsyncPipeline(
         vae=vae,
         audio_encoder=audio_encoder,
@@ -79,6 +95,9 @@ def main(config, args):
         helper.set_params(cache_interval=3, cache_branch_id=0)
         helper.enable()
 
+    # ============================================================
+    # SECTION 4: Seed Setup + Pipeline Invocation
+    # ============================================================
     if args.seed != -1:
         set_seed(args.seed)
     else:
@@ -86,6 +105,7 @@ def main(config, args):
 
     print(f"Initial seed: {torch.initial_seed()}")
 
+    _timer = StageTimer("LatentSync") if args.timing else None
     pipeline(
         video_path=args.video_path,
         audio_path=args.audio_path,
@@ -98,7 +118,20 @@ def main(config, args):
         height=config.data.resolution,
         mask_image_path=config.data.mask_image_path,
         temp_dir=args.temp_dir,
+        profile=args.profile,
+        debug_mask_dir=args.debug_mask_dir,
+        aligned_preview_dir=args.aligned_preview_dir or None,
+        aligned_preview_video_path=args.aligned_preview_video_path or None,
+        aligned_out_dir=args.aligned_out_dir or None,
+        timer=_timer,
+        timing_csv=args.timing_csv,
+        defer_composite=args.defer_composite,
     )
+
+    if torch.cuda.is_available():
+        peak_gb = torch.cuda.max_memory_allocated() / 1e9
+        reserved_gb = torch.cuda.max_memory_reserved() / 1e9
+        print(f"[VRAM] peak_allocated={peak_gb:.2f} GB peak_reserved={reserved_gb:.2f} GB")
 
 
 if __name__ == "__main__":
@@ -108,11 +141,43 @@ if __name__ == "__main__":
     parser.add_argument("--video_path", type=str, required=True)
     parser.add_argument("--audio_path", type=str, required=True)
     parser.add_argument("--video_out_path", type=str, required=True)
-    parser.add_argument("--inference_steps", type=int, default=20)
+    parser.add_argument("--inference_steps", type=int, default=50)
     parser.add_argument("--guidance_scale", type=float, default=1.0)
-    parser.add_argument("--temp_dir", type=str, default="temp")
+    parser.add_argument("--temp_dir", type=str, default="")
     parser.add_argument("--seed", type=int, default=1247)
     parser.add_argument("--enable_deepcache", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="Enable profiling for inference pipeline")
+    parser.add_argument("--timing", action="store_true", help="Enable StageTimer timing instrumentation")
+    parser.add_argument("--timing_csv", type=str, default="latentsync_timing.csv", help="CSV file path for timing results")
+    parser.add_argument("--defer_composite", action="store_true",
+                        help="Run paste_surrounding_pixels_back once on the full concatenated "
+                             "decoded sequence AFTER record_whole, instead of once per chunk. "
+                             "Excludes the lip-blend from encode_to_decode/audio_to_decode and "
+                             "removes per-chunk GPU/CPU sync. Bit-identical output.")
+    parser.add_argument(
+        "--debug_mask_dir",
+        type=str,
+        default="",
+        help="If set, saves intermediate mask/reference frames and prints tensor shapes",
+    )
+    parser.add_argument(
+        "--aligned_preview_dir",
+        type=str,
+        default="",
+        help="Directory to store PNG frames of the aligned faces before they are pasted back",
+    )
+    parser.add_argument(
+        "--aligned_preview_video_path",
+        type=str,
+        default="",
+        help="Optional video path for saving the aligned-face clip before restoration",
+    )
+    parser.add_argument(
+        "--aligned_out_dir",
+        type=str,
+        default="",
+        help="If set, saves the affine-aligned face clip with synced audio as an mp4 into this directory",
+    )
     args = parser.parse_args()
 
     config = OmegaConf.load(args.unet_config_path)

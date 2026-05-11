@@ -50,3 +50,10 @@ wandb/
 !/docs/*
 !/internal/*.png
 .cog/
+modal_out/
+modal_out_h100/
+*_benchmark_results.csv
+debug/
+temp/
+output*.txt
+video_outputs/

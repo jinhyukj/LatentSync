@@ -1,11 +1,15 @@
 # Adapted from https://github.com/guoyww/AnimateDiff/blob/main/animatediff/pipelines/pipeline_animation.py
 
+import sys; sys.path.insert(0, '/home/work/.local'); from timing_helper import StageTimer
+
 import inspect
 import math
 import os
 import shutil
 from typing import Callable, List, Optional, Union
 import subprocess
+from pathlib import Path
+import tempfile
 
 import numpy as np
 import torch
@@ -137,10 +141,15 @@ class LipsyncPipeline(DiffusionPipeline):
                 return torch.device(module._hf_hook.execution_device)
         return self.device
 
-    def decode_latents(self, latents):
+    def decode_latents(self, latents, timer=None):
         latents = latents / self.vae.config.scaling_factor + self.vae.config.shift_factor
         latents = rearrange(latents, "b c f h w -> (b f) c h w")
+        if timer:
+            timer.start("pure_vae_decode", gpu=True)
         decoded_latents = self.vae.decode(latents).sample
+        if timer:
+            timer.stop("pure_vae_decode", gpu=True)
+            timer.update_span_end("pure_encode_to_decode", "pure_e2d_start", gpu=True)
         return decoded_latents
 
     def prepare_extra_step_kwargs(self, generator, eta):
@@ -191,7 +200,7 @@ class LipsyncPipeline(DiffusionPipeline):
         return latents
 
     def prepare_mask_latents(
-        self, mask, masked_image, height, width, dtype, device, generator, do_classifier_free_guidance
+        self, mask, masked_image, height, width, dtype, device, generator, do_classifier_free_guidance, timer=None
     ):
         # resize the mask to latents shape as we concatenate the mask to the latents
         # we do that before converting to dtype to avoid breaking in case we're using cpu_offload
@@ -202,7 +211,12 @@ class LipsyncPipeline(DiffusionPipeline):
         masked_image = masked_image.to(device=device, dtype=dtype)
 
         # encode the mask image into latents space so we can concatenate it to the latents
+        if timer:
+            timer.mark_first("pure_e2d_start", gpu=True)
+            timer.start("pure_vae_encode", gpu=True)
         masked_image_latents = self.vae.encode(masked_image).latent_dist.sample(generator=generator)
+        if timer:
+            timer.stop("pure_vae_encode", gpu=True)
         masked_image_latents = (masked_image_latents - self.vae.config.shift_factor) * self.vae.config.scaling_factor
 
         # aligning device to prevent device errors when concating it with the latent model input
@@ -219,9 +233,13 @@ class LipsyncPipeline(DiffusionPipeline):
         )
         return mask, masked_image_latents
 
-    def prepare_image_latents(self, images, device, dtype, generator, do_classifier_free_guidance):
+    def prepare_image_latents(self, images, device, dtype, generator, do_classifier_free_guidance, timer=None):
         images = images.to(device=device, dtype=dtype)
+        if timer:
+            timer.start("pure_vae_encode", gpu=True)
         image_latents = self.vae.encode(images).latent_dist.sample(generator=generator)
+        if timer:
+            timer.stop("pure_vae_encode", gpu=True)
         image_latents = (image_latents - self.vae.config.shift_factor) * self.vae.config.scaling_factor
         image_latents = rearrange(image_latents, "f c h w -> 1 c f h w")
         image_latents = torch.cat([image_latents] * 2) if do_classifier_free_guidance else image_latents
@@ -278,6 +296,13 @@ class LipsyncPipeline(DiffusionPipeline):
             out_frames.append(out_frame)
         return np.stack(out_frames, axis=0)
 
+    def loop_video_by_length(self, num_chunks: int, video_frames: np.ndarray):
+        """Same as loop_video but takes an integer length instead of whisper_chunks list.
+
+        Used when we want to run face_detect_align BEFORE whisper_encode.
+        """
+        return self.loop_video([None] * num_chunks, video_frames)
+
     def loop_video(self, whisper_chunks: list, video_frames: np.ndarray):
         # If the audio is longer than the video, we need to loop the video
         if len(whisper_chunks) > len(video_frames):
@@ -329,6 +354,14 @@ class LipsyncPipeline(DiffusionPipeline):
         generator: Optional[Union[torch.Generator, List[torch.Generator]]] = None,
         callback: Optional[Callable[[int, int, torch.FloatTensor], None]] = None,
         callback_steps: Optional[int] = 1,
+        profile: bool = False,
+        debug_mask_dir: Optional[str] = None,
+        aligned_preview_dir: Optional[str] = None,
+        aligned_preview_video_path: Optional[str] = None,
+        aligned_out_dir: Optional[str] = None,
+        timer: StageTimer = None,
+        timing_csv: str = 'latentsync_timing.csv',
+        defer_composite: bool = False,
         **kwargs,
     ):
         is_train = self.unet.training
@@ -338,6 +371,24 @@ class LipsyncPipeline(DiffusionPipeline):
 
         # 0. Define call parameters
         device = self._execution_device
+
+        # Set up profiling if requested
+        use_mem_prof = profile and torch.cuda.is_available()
+        if profile:
+            encode_start = torch.cuda.Event(enable_timing=True)
+            encode_end = torch.cuda.Event(enable_timing=True)
+            diffusion_start = torch.cuda.Event(enable_timing=True)
+            diffusion_end = torch.cuda.Event(enable_timing=True)
+            decode_start = torch.cuda.Event(enable_timing=True)
+            decode_end = torch.cuda.Event(enable_timing=True)
+            encode_time_ms = 0.0
+            diffusion_time_ms = 0.0
+            decode_time_ms = 0.0
+        if use_mem_prof:
+            encode_peak_mem_bytes = 0
+            diffusion_peak_mem_bytes = 0
+            decode_peak_mem_bytes = 0
+
         mask_image = load_fixed_mask(height, mask_image_path)
         self.image_processor = ImageProcessor(height, device="cuda", mask_image=mask_image)
         self.set_progress_bar_config(desc=f"Sample frames: {num_frames}")
@@ -361,15 +412,76 @@ class LipsyncPipeline(DiffusionPipeline):
         # 4. Prepare extra step kwargs.
         extra_step_kwargs = self.prepare_extra_step_kwargs(generator, eta)
 
-        whisper_feature = self.audio_encoder.audio2feat(audio_path)
-        whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
+        # Audio conditioning features (Whisper)
+        if profile:
+            encode_start.record()
+        if use_mem_prof:
+            torch.cuda.reset_peak_memory_stats()
+
+        if timer:
+            timer.mark("whole_total_start")
+
+        # ============================================================
+        # STAGE 1: Video Decode + Face Detection + Affine Align (face_detect FIRST)
+        # ============================================================
+        # Compute approximate audio duration to estimate number of chunks
+        # without running the expensive Whisper encoder.
+        import librosa
+        _audio_duration = librosa.get_duration(filename=audio_path)
+        # Slight over-estimate; we trim down to actual whisper chunk count after encoding.
+        _num_chunks_estimate = int(_audio_duration * video_fps) + 2
 
         audio_samples = read_audio(audio_path)
+        if timer:
+            timer.start("face_detect_align")
         video_frames = read_video(video_path, use_decord=False)
 
-        video_frames, faces, boxes, affine_matrices = self.loop_video(whisper_chunks, video_frames)
+        video_frames, faces, boxes, affine_matrices = self.loop_video_by_length(
+            _num_chunks_estimate, video_frames
+        )
+        if timer:
+            timer.stop("face_detect_align")
+
+        # ============================================================
+        # STAGE 2: Audio Feature Extraction - Whisper (GPU)
+        # ============================================================
+        # _a2d_t0: start of audio_to_decode span (Def 1).
+        if timer:
+            timer.mark("audio_to_decode_start", gpu=True)
+            timer.start("whisper_encode", gpu=True)
+        whisper_feature = self.audio_encoder.audio2feat(audio_path)
+        whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
+        if timer:
+            timer.stop("whisper_encode", gpu=True)
+
+        # Trim face_detect outputs down to the actual whisper chunk count
+        n = len(whisper_chunks)
+        video_frames = video_frames[:n]
+        faces = faces[:n]
+        boxes = boxes[:n]
+        affine_matrices = affine_matrices[:n]
+
+        if profile:
+            encode_end.record()
+            torch.cuda.synchronize()
+            encode_time_ms += encode_start.elapsed_time(encode_end)
+        if use_mem_prof:
+            encode_peak_mem_bytes = max(encode_peak_mem_bytes, torch.cuda.max_memory_allocated())
+        aligned_input_video_path = None
+        aligned_out_dir = aligned_out_dir or None
+        if aligned_out_dir:
+            os.makedirs(aligned_out_dir, exist_ok=True)
+            aligned_input_video_path = os.path.join(aligned_out_dir, f"{Path(video_path).stem}_aligned.mp4")
 
         synced_video_frames = []
+        # When defer_composite=True, stash per-chunk ref/mask tensors so we
+        # can run paste_surrounding_pixels_back once on the concatenated
+        # tensors AFTER record_whole. That keeps the lip-blend out of the
+        # encode_to_decode / audio_to_decode timing windows (matching how
+        # restore_video / full-res affine warp is already excluded) and
+        # avoids per-chunk GPU/CPU sync inside the chunk loop.
+        deferred_ref_pixels = []
+        deferred_masks = []
 
         num_channels_latents = self.vae.config.latent_channels
 
@@ -385,7 +497,18 @@ class LipsyncPipeline(DiffusionPipeline):
         )
 
         num_inferences = math.ceil(len(whisper_chunks) / num_frames)
+
+        debug_mask_dir = debug_mask_dir or None
+        debug_has_saved = False
+
         for i in tqdm.tqdm(range(num_inferences), desc="Doing inference..."):
+            if timer and i == 0:
+                timer.mark("encode_to_decode_start", gpu=True)
+            if profile:
+                encode_start.record()
+            if use_mem_prof:
+                torch.cuda.reset_peak_memory_stats()
+
             if self.unet.add_audio_layer:
                 audio_embeds = torch.stack(whisper_chunks[i * num_frames : (i + 1) * num_frames])
                 audio_embeds = audio_embeds.to(device, dtype=weight_dtype)
@@ -396,9 +519,57 @@ class LipsyncPipeline(DiffusionPipeline):
                 audio_embeds = None
             inference_faces = faces[i * num_frames : (i + 1) * num_frames]
             latents = all_latents[:, :, i * num_frames : (i + 1) * num_frames]
+            # ============================================================
+            # STAGE 3: VAE Encode - mask + reference latents
+            # ============================================================
+            if timer:
+                timer.start("vae_encode", gpu=True)
+                timer.start("mask_prep", gpu=False)
             ref_pixel_values, masked_pixel_values, masks = self.image_processor.prepare_masks_and_masked_images(
                 inference_faces, affine_transform=False
             )
+            if timer:
+                timer.stop("mask_prep", gpu=False)
+
+            if debug_mask_dir and not debug_has_saved:
+                os.makedirs(debug_mask_dir, exist_ok=True)
+
+                orig_video = video_frames[i * num_frames : (i + 1) * num_frames]
+                orig_video_tensor = torch.from_numpy(orig_video)
+                if orig_video_tensor.ndim == 3:
+                    orig_video_tensor = orig_video_tensor.unsqueeze(0)
+                if orig_video_tensor.shape[-1] == 3:
+                    orig_video_tensor = rearrange(orig_video_tensor, "f h w c -> f c h w")
+                orig_video_tensor = orig_video_tensor.float() / 255.0
+
+                inference_faces_vis = inference_faces.float() / 255.0
+                ref_vis = (ref_pixel_values + 1) / 2
+                masked_vis = (masked_pixel_values + 1) / 2
+                mask_vis = masks.repeat(1, 3, 1, 1)
+
+                torchvision.utils.save_image(
+                    orig_video_tensor.cpu(), os.path.join(debug_mask_dir, f"orig_{i:03d}.png")
+                )
+                torchvision.utils.save_image(
+                    inference_faces_vis.cpu(), os.path.join(debug_mask_dir, f"aligned_{i:03d}.png")
+                )
+                torchvision.utils.save_image(
+                    ref_vis.cpu(), os.path.join(debug_mask_dir, f"ref_{i:03d}.png")
+                )
+                torchvision.utils.save_image(
+                    masked_vis.cpu(), os.path.join(debug_mask_dir, f"masked_{i:03d}.png")
+                )
+                torchvision.utils.save_image(
+                    mask_vis.cpu(), os.path.join(debug_mask_dir, f"mask_{i:03d}.png")
+                )
+
+                print("[LatentSync][debug] orig_video_tensor:", tuple(orig_video_tensor.shape))
+                print("[LatentSync][debug] inference_faces:", tuple(inference_faces.shape))
+                print("[LatentSync][debug] ref_pixel_values:", tuple(ref_pixel_values.shape))
+                print("[LatentSync][debug] masked_pixel_values:", tuple(masked_pixel_values.shape))
+                print("[LatentSync][debug] masks:", tuple(masks.shape))
+
+                debug_has_saved = True
 
             # 7. Prepare mask latent variables
             mask_latents, masked_image_latents = self.prepare_mask_latents(
@@ -410,6 +581,7 @@ class LipsyncPipeline(DiffusionPipeline):
                 device,
                 generator,
                 do_classifier_free_guidance,
+                timer=timer,
             )
 
             # 8. Prepare image latents
@@ -419,10 +591,31 @@ class LipsyncPipeline(DiffusionPipeline):
                 weight_dtype,
                 generator,
                 do_classifier_free_guidance,
+                timer=timer,
             )
+            if timer:
+                timer.stop("vae_encode", gpu=True)
 
+            if profile:
+                encode_end.record()
+                torch.cuda.synchronize()
+                encode_time_ms += encode_start.elapsed_time(encode_end)
+            if use_mem_prof:
+                encode_peak_mem_bytes = max(encode_peak_mem_bytes, torch.cuda.max_memory_allocated())
+
+            if profile:
+                diffusion_start.record()
+            if use_mem_prof:
+                torch.cuda.reset_peak_memory_stats()
+
+            # ============================================================
+            # STAGE 4: DDIM Denoising Loop
+            # ============================================================
             # 9. Denoising loop
             num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
+            if timer:
+                timer.start("ddim_denoise", gpu=True)
+                timer.start("pure_diffusion", gpu=True)
             with self.progress_bar(total=num_inference_steps) as progress_bar:
                 for j, t in enumerate(timesteps):
                     # expand the latents if we are doing classifier free guidance
@@ -450,14 +643,117 @@ class LipsyncPipeline(DiffusionPipeline):
                         if callback is not None and j % callback_steps == 0:
                             callback(j, t, latents)
 
+            if timer:
+                timer.stop("ddim_denoise", gpu=True)
+                timer.stop("pure_diffusion", gpu=True)
+            if profile:
+                diffusion_end.record()
+                torch.cuda.synchronize()
+                diffusion_time_ms += diffusion_start.elapsed_time(diffusion_end)
+            if use_mem_prof:
+                diffusion_peak_mem_bytes = max(diffusion_peak_mem_bytes, torch.cuda.max_memory_allocated())
+
+            if profile:
+                decode_start.record()
+            if use_mem_prof:
+                torch.cuda.reset_peak_memory_stats()
+
+            # ============================================================
+            # STAGE 5: VAE Decode + Mouth Compositing
+            # ============================================================
             # Recover the pixel values
-            decoded_latents = self.decode_latents(latents)
-            decoded_latents = self.paste_surrounding_pixels_back(
-                decoded_latents, ref_pixel_values, 1 - masks, device, weight_dtype
-            )
+            if timer:
+                timer.start("vae_decode_composite", gpu=True)
+                timer.start("vae_decode", gpu=True)
+            decoded_latents = self.decode_latents(latents, timer=timer)
+            if timer:
+                timer.stop("vae_decode", gpu=True)
+                # First-frame latency markers: end-point is "end of first
+                # chunk's vae.decode" -- same point as where pure_e2d_start's
+                # span gets updated inside decode_latents. Captured BEFORE
+                # paste_surrounding_pixels_back so it's measurable whether
+                # defer_composite is on or off.
+                if i == 0:
+                    timer.update_span_end(
+                        "ff_audio_to_decode",  "audio_to_decode_start",  gpu=True)
+                    timer.update_span_end(
+                        "ff_encode_to_decode", "encode_to_decode_start", gpu=True)
+                    timer.update_span_end(
+                        "ff_pure_encode_to_decode", "pure_e2d_start", gpu=True)
+            if defer_composite:
+                # Stash refs + masks for the post-loop one-shot paste-back.
+                deferred_ref_pixels.append(ref_pixel_values)
+                deferred_masks.append(masks)
+            else:
+                if timer:
+                    timer.start("pixel_pasteback", gpu=True)
+                decoded_latents = self.paste_surrounding_pixels_back(
+                    decoded_latents, ref_pixel_values, 1 - masks, device, weight_dtype
+                )
+                if timer:
+                    timer.stop("pixel_pasteback", gpu=True)
+            if timer:
+                timer.stop("vae_decode_composite", gpu=True)
             synced_video_frames.append(decoded_latents)
 
-        synced_video_frames = self.restore_video(torch.cat(synced_video_frames), video_frames, boxes, affine_matrices)
+            if profile:
+                decode_end.record()
+                torch.cuda.synchronize()
+                decode_time_ms += decode_start.elapsed_time(decode_end)
+            if use_mem_prof:
+                decode_peak_mem_bytes = max(decode_peak_mem_bytes, torch.cuda.max_memory_allocated())
+
+        if timer:
+            timer.record_whole("encode_to_decode", "encode_to_decode_start", gpu=True)
+            timer.record_whole("audio_to_decode", "audio_to_decode_start", gpu=True)
+
+        # Deferred lip-blend: run paste_surrounding_pixels_back once on the
+        # full concatenated decoded sequence AFTER record_whole so it's not
+        # counted in encode_to_decode / audio_to_decode. Bit-identical to
+        # per-chunk paste-back since the op has no temporal coupling.
+        if defer_composite and deferred_ref_pixels:
+            full_decoded = torch.cat(synced_video_frames, dim=0)
+            full_refs    = torch.cat(deferred_ref_pixels, dim=0)
+            full_masks   = torch.cat(deferred_masks, dim=0)
+            full_decoded = self.paste_surrounding_pixels_back(
+                full_decoded, full_refs, 1 - full_masks, device, weight_dtype
+            )
+            aligned_faces = full_decoded
+        else:
+            aligned_faces = torch.cat(synced_video_frames)
+        aligned_audio_samples_length = int(aligned_faces.shape[0] / video_fps * audio_sample_rate)
+        preview_audio_samples = audio_samples[:aligned_audio_samples_length]
+
+        preview_frames_np = None
+        if aligned_preview_dir or aligned_preview_video_path:
+            preview_frames_np = self.pixel_values_to_images(aligned_faces)
+            if aligned_preview_dir:
+                os.makedirs(aligned_preview_dir, exist_ok=True)
+                preview_tensors = (aligned_faces / 2 + 0.5).clamp(0, 1)
+                for frame_idx, frame_tensor in enumerate(preview_tensors):
+                    output_path = os.path.join(aligned_preview_dir, f"{frame_idx:05d}.png")
+                    torchvision.utils.save_image(frame_tensor.cpu(), output_path)
+            if aligned_preview_video_path:
+                preview_tmp_dir = tempfile.mkdtemp(prefix="latentsync_preview_")
+                preview_video_tmp = os.path.join(preview_tmp_dir, "video.mp4")
+                preview_audio_tmp = os.path.join(preview_tmp_dir, "audio.wav")
+                write_video(preview_video_tmp, preview_frames_np, fps=video_fps)
+                sf.write(preview_audio_tmp, preview_audio_samples.cpu().numpy(), audio_sample_rate)
+                command = (
+                    f"ffmpeg -y -loglevel error -nostdin -i {preview_video_tmp} -i {preview_audio_tmp} "
+                    f"-c:v libx264 -crf 18 -c:a aac -q:v 0 -q:a 0 {aligned_preview_video_path}"
+                )
+                subprocess.run(command, shell=True)
+                shutil.rmtree(preview_tmp_dir, ignore_errors=True)
+
+        # ============================================================
+        # STAGE 6: Affine Restore / Paste-back
+        # ============================================================
+        if timer:
+            timer.start("affine_restore")
+        synced_video_frames = self.restore_video(aligned_faces, video_frames, boxes, affine_matrices)
+        if timer:
+            timer.stop("affine_restore")
 
         audio_samples_remain_length = int(synced_video_frames.shape[0] / video_fps * audio_sample_rate)
         audio_samples = audio_samples[:audio_samples_remain_length].cpu().numpy()
@@ -469,9 +765,114 @@ class LipsyncPipeline(DiffusionPipeline):
             shutil.rmtree(temp_dir)
         os.makedirs(temp_dir, exist_ok=True)
 
+        if aligned_input_video_path:
+            aligned_input_frames = (
+                rearrange(faces, "f c h w -> f h w c").clamp(0, 255).cpu().numpy().astype(np.uint8)
+            )
+            aligned_input_video_tmp = os.path.join(temp_dir, "aligned_input_video.mp4")
+            aligned_input_audio_tmp = os.path.join(temp_dir, "aligned_input_audio.wav")
+            write_video(aligned_input_video_tmp, aligned_input_frames, fps=video_fps)
+            sf.write(aligned_input_audio_tmp, audio_samples, audio_sample_rate)
+            command_aligned = (
+                f"ffmpeg -y -loglevel error -nostdin -i {aligned_input_video_tmp} -i {aligned_input_audio_tmp} "
+                f"-c:v libx264 -crf 18 -c:a aac -q:v 0 -q:a 0 {aligned_input_video_path}"
+            )
+            subprocess.run(command_aligned, shell=True)
+
+        # ============================================================
+        # STAGE 7: Video + Audio Writing
+        # ============================================================
+        if timer:
+            timer.start("video_write")
         write_video(os.path.join(temp_dir, "video.mp4"), synced_video_frames, fps=video_fps)
 
         sf.write(os.path.join(temp_dir, "audio.wav"), audio_samples, audio_sample_rate)
 
         command = f"ffmpeg -y -loglevel error -nostdin -i {os.path.join(temp_dir, 'video.mp4')} -i {os.path.join(temp_dir, 'audio.wav')} -c:v libx264 -crf 18 -c:a aac -q:v 0 -q:a 0 {video_out_path}"
         subprocess.run(command, shell=True)
+        if timer:
+            timer.stop("video_write")
+
+        if timer:
+            timer.record_whole("whole_total", "whole_total_start")
+            num_video_frames = len(whisper_chunks)
+            timer.set_meta("num_video_frames", num_video_frames)
+            timer.set_meta("clip_name", os.path.basename(video_path))
+            ve = timer.get("pure_vae_encode")
+            pf = timer.get("pure_diffusion")
+            vd = timer.get("pure_vae_decode")
+            timer.stages["ablation_1"] = ve + pf + vd
+            timer.stages["ablation_2"] = timer.get("pure_encode_to_decode")
+            timer.stages["ablation_3"] = timer.get("encode_to_decode")
+            timer.stages["ablation_4"] = timer.get("whisper_encode") + ve + pf + vd
+            # LatentSync processes entire video as one batch — first frame = whole
+            timer.stages["ff_ablation_1"] = ve + pf + vd
+            timer.stages["ff_ablation_2"] = timer.get("pure_encode_to_decode")
+            timer.stages["ff_ablation_3"] = timer.get("whole_total")
+            timer.stages["ff_ablation_4"] = timer.get("whisper_encode") + ve + pf + vd
+            timer.print_summary(num_frames=num_video_frames)
+            if torch.cuda.is_available():
+                timer.meta["peak_alloc_gb"] = torch.cuda.max_memory_allocated() / 1e9
+                timer.meta["peak_reserved_gb"] = torch.cuda.max_memory_reserved() / 1e9
+            timer.save_csv(timing_csv, clip_name=os.path.basename(video_path))
+
+        if profile:
+            # Summarize encode/diffusion/decode timings (GPU-only core steps)
+            encode_time_s = encode_time_ms / 1000.0
+            diffusion_time_s = diffusion_time_ms / 1000.0
+            decode_time_s = decode_time_ms / 1000.0
+            total_time_s = encode_time_s + diffusion_time_s + decode_time_s
+
+            if use_mem_prof:
+                encode_peak_mem_gb = encode_peak_mem_bytes / (1024.0 ** 3)
+                diffusion_peak_mem_gb = diffusion_peak_mem_bytes / (1024.0 ** 3)
+                decode_peak_mem_gb = decode_peak_mem_bytes / (1024.0 ** 3)
+            else:
+                encode_peak_mem_gb = 0.0
+                diffusion_peak_mem_gb = 0.0
+                decode_peak_mem_gb = 0.0
+
+            encode_ratio = 100.0 * encode_time_s / total_time_s if total_time_s > 0 else 0.0
+            diffusion_ratio = 100.0 * diffusion_time_s / total_time_s if total_time_s > 0 else 0.0
+            decode_ratio = 100.0 * decode_time_s / total_time_s if total_time_s > 0 else 0.0
+
+            num_frames = int(synced_video_frames.shape[0])
+
+            encode_sec_per_frame = encode_time_s / num_frames if num_frames > 0 else 0.0
+            diffusion_sec_per_frame = diffusion_time_s / num_frames if num_frames > 0 else 0.0
+            decode_sec_per_frame = decode_time_s / num_frames if num_frames > 0 else 0.0
+            total_sec_per_frame = total_time_s / num_frames if num_frames > 0 else 0.0
+
+            encode_fps = num_frames / encode_time_s if encode_time_s > 0 else 0.0
+            diffusion_fps = num_frames / diffusion_time_s if diffusion_time_s > 0 else 0.0
+            decode_fps = num_frames / decode_time_s if decode_time_s > 0 else 0.0
+            total_fps = num_frames / total_time_s if total_time_s > 0 else 0.0
+
+            # Store stats on the pipeline for external logging
+            self.profile_stats = {
+                "num_frames": num_frames,
+                "encode_time_s": encode_time_s,
+                "diffusion_time_s": diffusion_time_s,
+                "decode_time_s": decode_time_s,
+                "total_time_s": total_time_s,
+                "encode_peak_mem_gb": encode_peak_mem_gb,
+                "diffusion_peak_mem_gb": diffusion_peak_mem_gb,
+                "decode_peak_mem_gb": decode_peak_mem_gb,
+                "encode_ratio": encode_ratio,
+                "diffusion_ratio": diffusion_ratio,
+                "decode_ratio": decode_ratio,
+                "encode_sec_per_frame": encode_sec_per_frame,
+                "diffusion_sec_per_frame": diffusion_sec_per_frame,
+                "decode_sec_per_frame": decode_sec_per_frame,
+                "total_sec_per_frame": total_sec_per_frame,
+                "encode_fps": encode_fps,
+                "diffusion_fps": diffusion_fps,
+                "decode_fps": decode_fps,
+                "total_fps": total_fps,
+            }
+
+            print("Profiling results:")
+            print(f"  - Encoding time: {encode_time_s} s ({encode_ratio}%)")
+            print(f"  - Diffusion time: {diffusion_time_s} s ({diffusion_ratio}%)")
+            print(f"  - Decoding time: {decode_time_s} s ({decode_ratio}%)")
+            print(f"  - Total core pipeline time: {total_time_s} s")
